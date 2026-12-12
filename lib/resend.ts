@@ -12,47 +12,13 @@ export type SubscribeResult =
   | { success: true; alreadyExists: boolean }
   | { success: false; error: string };
 
-type ContactPage = {
-  object: 'list';
-  data: Array<{ id: string }>;
-  has_more?: boolean;
-};
+// Since Resend's November 2025 "Global Contacts" change, contacts belong to the
+// whole account and the former Audience is a Segment with the same ID. The
+// waitlist is therefore the *segment* RESEND_AUDIENCE_ID — never count or
+// dedupe against account-wide contacts, which include people not on it.
 
 /**
- * One page of audience contacts. Reads the legacy /audiences endpoint FIRST —
- * the same resource new signups are written to via contacts.create — so a
- * fresh contact is immediately visible to the counter. (The SDK's
- * contacts.list maps audienceId onto the newer /segments endpoint, which can
- * lag or diverge from the audience; it's kept only as a fallback.)
- */
-async function listContactPage(
-  audienceId: string,
-  after?: string,
-): Promise<ContactPage | null> {
-  const client = getClient();
-  const qs = `limit=100${after ? `&after=${encodeURIComponent(after)}` : ''}`;
-
-  const legacy = await client.get<ContactPage>(
-    `/audiences/${audienceId}/contacts?${qs}`,
-  );
-  if (!legacy.error && legacy.data && Array.isArray(legacy.data.data)) {
-    return legacy.data;
-  }
-
-  const seg = await client.contacts.list({
-    audienceId,
-    limit: 100,
-    ...(after ? { after } : {}),
-  });
-  if (!seg.error && seg.data && Array.isArray(seg.data.data)) {
-    return seg.data;
-  }
-
-  return null;
-}
-
-/**
- * Real signup count from the Resend audience.
+ * Real waitlist size: the number of contacts in the waitlist segment.
  * Returns null when env vars are missing or the API call fails —
  * callers hide the counter in that case.
  */
@@ -62,17 +28,22 @@ export async function getSubscriberCount(): Promise<number | null> {
   }
 
   try {
-    const audienceId = process.env.RESEND_AUDIENCE_ID;
+    const segmentId = process.env.RESEND_AUDIENCE_ID;
     // Pages default to only 20 items, so a single call would plateau the
     // counter well before every email is counted. Page through the whole
-    // audience, deduping by id so a repeated/stuck cursor can never overcount.
+    // segment, deduping by id so a repeated/stuck cursor can never overcount.
     const ids = new Set<string>();
     let after: string | undefined;
 
     for (let page = 0; page < 200; page++) {
-      const data = await listContactPage(audienceId, after);
+      // GET /segments/{id}/contacts — members of the waitlist segment only.
+      const { data, error } = await getClient().contacts.list({
+        segmentId,
+        limit: 100,
+        ...(after ? { after } : {}),
+      });
 
-      if (!data) {
+      if (error || !data || !Array.isArray(data.data)) {
         // First page failed → unknown; a later page failed → keep what we have.
         return page === 0 ? null : ids.size;
       }
@@ -100,36 +71,44 @@ export async function addSubscriber(email: string): Promise<SubscribeResult> {
     throw new Error('RESEND_API_KEY and RESEND_AUDIENCE_ID must be set in .env.local');
   }
 
-  const audienceId = process.env.RESEND_AUDIENCE_ID;
+  const segmentId = process.env.RESEND_AUDIENCE_ID;
+  const client = getClient();
 
-  // Reliable duplicate check: if this email is already a contact, it's an
-  // idempotent no-op — don't re-create, re-email, or tick the counter.
-  // Any lookup failure falls through to create (safe: Resend upserts by email).
+  // "Already signed up" means already in the waitlist segment — not merely an
+  // existing contact somewhere in the account. A lookup failure (e.g. the
+  // email isn't a contact yet) just falls through to the add below.
   try {
-    const existing = await getClient().contacts.get({ audienceId, email });
-    if (existing.data?.id) {
+    const membership = await client.contacts.segments.list({ email, limit: 100 });
+    if (!membership.error && membership.data?.data.some((s) => s.id === segmentId)) {
       return { success: true, alreadyExists: true };
     }
   } catch {
-    /* fall through to create */
+    /* fall through */
   }
 
-  const { error } = await getClient().contacts.create({
+  // Add to the waitlist (creates the contact if it doesn't exist yet).
+  const created = await client.contacts.create({
     email,
-    audienceId,
+    audienceId: segmentId,
     unsubscribed: false,
   });
-
-  if (error) {
-    // Fallback: some Resend API versions surface an existing email as an error
-    // instead of returning it — still treat "already exists" as a signup.
-    if (/already\s*exist|duplicate/i.test(error.message)) {
-      return { success: true, alreadyExists: true };
-    }
-    return { success: false, error: error.message };
+  if (!created.error) {
+    return { success: true, alreadyExists: false };
   }
 
-  return { success: true, alreadyExists: false };
+  // The email is already a contact account-wide: make sure it's on the waitlist.
+  if (/already\s*exist|duplicate/i.test(created.error.message)) {
+    const added = await client.contacts.segments.add({ email, segmentId });
+    if (!added.error) {
+      return { success: true, alreadyExists: false };
+    }
+    if (/already/i.test(added.error.message)) {
+      return { success: true, alreadyExists: true };
+    }
+    return { success: false, error: added.error.message };
+  }
+
+  return { success: false, error: created.error.message };
 }
 
 export async function sendWelcomeEmail(email: string): Promise<void> {
