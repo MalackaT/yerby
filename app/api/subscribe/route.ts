@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { addSubscriber, sendWelcomeEmail } from '@/lib/resend';
+import { isOnWaitlist, sendConfirmationEmail } from '@/lib/resend';
+import { createConfirmLink } from '@/lib/confirmation';
 import {
   checkFormToken,
   checkRateLimit,
@@ -7,11 +8,14 @@ import {
   emailDomainCanReceiveMail,
   markFormTokenUsed,
 } from '@/lib/botProtection';
+import { turnstileEnabled, verifyTurnstile } from '@/lib/turnstile';
 
 export const dynamic = 'force-dynamic';
+export const fetchCache = 'force-no-store';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const SUCCESS_MESSAGE = 'Jsi na seznamu. Sleduj nás!';
+const PENDING_MESSAGE =
+  'Poslali jsme ti potvrzovací e-mail. Klikni na odkaz v něm a jsi na seznamu. Nevidíš ho? Mrkni do spamu.';
 
 export async function POST(req: NextRequest) {
   let body: Record<string, unknown>;
@@ -27,7 +31,7 @@ export async function POST(req: NextRequest) {
   // a real signup so the bot learns nothing — but save and send nothing.
   if (typeof body.extra_note === 'string' && body.extra_note.trim() !== '') {
     console.warn('[subscribe] blocked: trap field filled');
-    return NextResponse.json({ success: true, alreadyExists: false, message: SUCCESS_MESSAGE });
+    return NextResponse.json({ success: true, pending: true, message: PENDING_MESSAGE });
   }
 
   const email = body.email;
@@ -54,6 +58,21 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Cloudflare Turnstile (when configured): stops bots that drive a real browser.
+  if (turnstileEnabled()) {
+    const human = await verifyTurnstile(body.turnstileToken, ip);
+    if (human === 'failed') {
+      console.warn('[subscribe] blocked: turnstile');
+      return NextResponse.json(
+        { error: 'Ověření, že nejste robot, se nezdařilo. Obnovte prosím stránku a zkuste to znovu.' },
+        { status: 403 },
+      );
+    }
+    if (human === 'unavailable') {
+      console.error('[subscribe] turnstile unavailable — signup allowed through');
+    }
+  }
+
   const rate = checkRateLimit(ip);
   if (rate !== 'ok') {
     console.warn(`[subscribe] blocked: rate limit (${rate})`);
@@ -68,7 +87,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Domains that can't receive email are fake (and would bounce the welcome email).
+  // Domains that can't receive email are fake (and would bounce our email).
   if (!(await emailDomainCanReceiveMail(normalized))) {
     console.warn('[subscribe] blocked: domain cannot receive mail');
     return NextResponse.json(
@@ -78,30 +97,25 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const result = await addSubscriber(normalized);
-
-    if (!result.success) {
-      return NextResponse.json({ error: result.error }, { status: 500 });
+    if (await isOnWaitlist(normalized)) {
+      markFormTokenUsed(body.token as string);
+      return NextResponse.json({
+        success: true,
+        alreadyExists: true,
+        message: 'Na seznamu už jsi. Díky! 🌿',
+      });
     }
 
+    // Double opt-in: nothing is added to the list until the owner of the
+    // address clicks the link (see /api/confirm).
+    await sendConfirmationEmail(normalized, createConfirmLink(req.nextUrl.origin, normalized));
     markFormTokenUsed(body.token as string);
-
-    // Only email — and only count — brand-new subscribers.
-    if (!result.alreadyExists) {
-      try {
-        await sendWelcomeEmail(normalized);
-      } catch (mailErr) {
-        console.error('[subscribe] welcome email failed:', mailErr);
-      }
-    }
-
-    return NextResponse.json({
-      success: true,
-      alreadyExists: result.alreadyExists,
-      message: result.alreadyExists ? 'Na seznamu už jsi. Díky! 🌿' : SUCCESS_MESSAGE,
-    });
+    return NextResponse.json({ success: true, pending: true, message: PENDING_MESSAGE });
   } catch (err) {
     console.error('[subscribe] error:', err);
-    return NextResponse.json({ error: 'Něco se pokazilo. Zkuste to prosím znovu.' }, { status: 500 });
+    return NextResponse.json(
+      { error: 'Nepodařilo se odeslat potvrzovací e-mail. Zkuste to prosím za chvíli znovu.' },
+      { status: 500 },
+    );
   }
 }

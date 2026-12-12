@@ -62,9 +62,15 @@ export default function WaitlistCounter() {
       if (reconcileTimer.current) clearTimeout(reconcileTimer.current);
       reconcileTimer.current = setTimeout(() => load(true), 6_000);
     }
+    // Someone just confirmed their email: re-read the real count.
+    function onRefresh() {
+      load(true);
+    }
     window.addEventListener('yerby:signup', onSignup);
+    window.addEventListener('yerby:refresh', onRefresh);
     return () => {
       window.removeEventListener('yerby:signup', onSignup);
+      window.removeEventListener('yerby:refresh', onRefresh);
       if (reconcileTimer.current) clearTimeout(reconcileTimer.current);
     };
   }, [load]);

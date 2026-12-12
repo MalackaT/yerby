@@ -66,24 +66,50 @@ export async function getSubscriberCount(): Promise<number | null> {
   }
 }
 
-export async function addSubscriber(email: string): Promise<SubscribeResult> {
+// Tiny in-memory cache so bursts of page loads don't hammer the Resend API.
+// Cleared whenever someone joins, so a confirmation shows up right away.
+const COUNT_TTL_MS = 5_000;
+let countCache: { count: number | null; at: number } | null = null;
+
+export async function getCachedSubscriberCount(): Promise<number | null> {
+  if (!countCache || countCache.count === null || Date.now() - countCache.at > COUNT_TTL_MS) {
+    countCache = { count: await getSubscriberCount(), at: Date.now() };
+  }
+  return countCache.count;
+}
+
+export function invalidateSubscriberCount(): void {
+  countCache = null;
+}
+
+function requireConfig(): string {
   if (!process.env.RESEND_API_KEY || !process.env.RESEND_AUDIENCE_ID) {
     throw new Error('RESEND_API_KEY and RESEND_AUDIENCE_ID must be set in .env.local');
   }
+  return process.env.RESEND_AUDIENCE_ID;
+}
 
-  const segmentId = process.env.RESEND_AUDIENCE_ID;
+/**
+ * Whether the email is already in the waitlist segment — not merely an
+ * existing contact somewhere in the account. A failed lookup (e.g. the email
+ * isn't a contact yet) counts as "no".
+ */
+export async function isOnWaitlist(email: string): Promise<boolean> {
+  const segmentId = requireConfig();
+  try {
+    const membership = await getClient().contacts.segments.list({ email, limit: 100 });
+    return Boolean(!membership.error && membership.data?.data.some((s) => s.id === segmentId));
+  } catch {
+    return false;
+  }
+}
+
+export async function addSubscriber(email: string): Promise<SubscribeResult> {
+  const segmentId = requireConfig();
   const client = getClient();
 
-  // "Already signed up" means already in the waitlist segment — not merely an
-  // existing contact somewhere in the account. A lookup failure (e.g. the
-  // email isn't a contact yet) just falls through to the add below.
-  try {
-    const membership = await client.contacts.segments.list({ email, limit: 100 });
-    if (!membership.error && membership.data?.data.some((s) => s.id === segmentId)) {
-      return { success: true, alreadyExists: true };
-    }
-  } catch {
-    /* fall through */
+  if (await isOnWaitlist(email)) {
+    return { success: true, alreadyExists: true };
   }
 
   // Add to the waitlist (creates the contact if it doesn't exist yet).
@@ -111,8 +137,57 @@ export async function addSubscriber(email: string): Promise<SubscribeResult> {
   return { success: false, error: created.error.message };
 }
 
+const escapeAttr = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+
+export async function sendConfirmationEmail(email: string, confirmUrl: string): Promise<void> {
+  const href = escapeAttr(confirmUrl);
+  const { error } = await getClient().emails.send({
+    from: 'Yerby <ahoj@drinkyerby.com>',
+    to: email,
+    subject: 'Potvrď svůj e-mail 🌿',
+    html: `
+  <div style="margin:0;padding:0;background-color:#f7f7f5;">
+    <div style="max-width:520px;margin:0 auto;padding:48px 24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;">
+
+      <div style="text-align:center;padding-bottom:36px;">
+        <img src="https://drinkyerby.com/logo-wordmark.png" alt="Yerby" width="220" style="display:inline-block;height:auto;max-width:80%;" />
+      </div>
+
+      <div style="background-color:#ffffff;border-radius:20px;padding:40px 32px;text-align:center;">
+
+        <h1 style="font-size:26px;font-weight:800;color:#2d3a2e;margin:0 0 16px;line-height:1.2;">
+          Ještě jeden krok
+        </h1>
+
+        <p style="font-size:16px;line-height:1.65;color:#3d4a3e;margin:0 0 28px;">
+          Klikni na tlačítko a potvrď svůj e-mail. Jakmile Yerby spustíme, ozveme se ti mezi prvními — i se slevou 20&nbsp;% na první objednávku.
+        </p>
+
+        <a href="${href}" style="display:inline-block;background-color:#598042;color:#ffffff;text-decoration:none;font-size:15px;font-weight:700;padding:14px 32px;border-radius:999px;">
+          Potvrdit e-mail
+        </a>
+
+        <p style="font-size:13px;line-height:1.6;color:#9aa39b;margin:28px 0 0;">
+          Odkaz platí 7 dní. Pokud jsi o nic nežádal(a), tento e-mail jednoduše ignoruj.
+        </p>
+
+      </div>
+
+      <div style="text-align:center;padding:28px 24px 0;">
+        <p style="font-size:13px;line-height:1.6;color:#9aa39b;margin:0;">
+          — tým Yerby 🌿
+        </p>
+      </div>
+
+    </div>
+  </div>
+    `,
+  });
+  if (error) throw new Error(`confirmation email failed: ${error.message}`);
+}
+
 export async function sendWelcomeEmail(email: string): Promise<void> {
-  await getClient().emails.send({
+  const { error } = await getClient().emails.send({
     from: 'Yerby <ahoj@drinkyerby.com>',
     to: email,
     subject: 'Jsi na seznamu 🌿',
@@ -154,4 +229,5 @@ export async function sendWelcomeEmail(email: string): Promise<void> {
   </div>
     `,
   });
+  if (error) throw new Error(`welcome email failed: ${error.message}`);
 }
