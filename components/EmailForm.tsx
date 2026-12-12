@@ -1,14 +1,51 @@
 'use client';
 
-import { useState, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 type Status = 'idle' | 'loading' | 'success' | 'error';
+
+// The server accepts a form token only once it's 3 s old; small margin for latency.
+const MIN_TOKEN_AGE_MS = 3_250;
 
 export default function EmailForm({ dark = false }: { dark?: boolean }) {
   const [email, setEmail] = useState('');
   const [status, setStatus] = useState<Status>('idle');
   const [message, setMessage] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const trapRef = useRef<HTMLInputElement>(null);
+  const tokenRef = useRef<{ value: string; at: number } | null>(null);
+
+  const fetchToken = useCallback(async () => {
+    try {
+      const res = await fetch('/api/form-token', { cache: 'no-store' });
+      const data: { token?: string } = await res.json();
+      tokenRef.current = data.token ? { value: data.token, at: Date.now() } : null;
+    } catch {
+      tokenRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchToken();
+  }, [fetchToken]);
+
+  async function post() {
+    if (!tokenRef.current) await fetchToken();
+    // People rarely submit within 3 s of the page loading; if they do, the
+    // loading dots just show a moment longer.
+    const wait = tokenRef.current ? MIN_TOKEN_AGE_MS - (Date.now() - tokenRef.current.at) : 0;
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+
+    return fetch('/api/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: email.trim(),
+        token: tokenRef.current?.value,
+        extra_note: trapRef.current?.value ?? '',
+      }),
+    });
+  }
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -17,11 +54,12 @@ export default function EmailForm({ dark = false }: { dark?: boolean }) {
     setStatus('loading');
 
     try {
-      const res = await fetch('/api/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: email.trim() }),
-      });
+      let res = await post();
+      if (res.status === 428) {
+        // Token missing, expired or from another network: get a fresh one, once.
+        tokenRef.current = null;
+        res = await post();
+      }
 
       const data: { message?: string; error?: string; alreadyExists?: boolean } =
         await res.json();
@@ -67,6 +105,22 @@ export default function EmailForm({ dark = false }: { dark?: boolean }) {
 
   return (
     <form onSubmit={handleSubmit} noValidate>
+      {/* Trap field: hidden from people and screen readers, but form-filling
+          bots tend to fill every input. A neutral name keeps browser autofill
+          away from it. */}
+      <div aria-hidden="true" className="absolute -left-[10000px] top-auto w-px h-px overflow-hidden">
+        <label htmlFor="extra_note">Nevyplňujte toto pole</label>
+        <input
+          ref={trapRef}
+          id="extra_note"
+          name="extra_note"
+          type="text"
+          tabIndex={-1}
+          autoComplete="off"
+          defaultValue=""
+        />
+      </div>
+
       <div className="flex flex-col sm:flex-row gap-2.5">
 
         <input
